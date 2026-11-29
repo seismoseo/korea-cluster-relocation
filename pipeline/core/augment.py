@@ -20,9 +20,23 @@ from pipeline import config
 from pipeline.core import sumio, evmap
 
 
-def sum_snapshot(cfg, velmodels=("kim1983", "kim2011")) -> dict:
+LEGACY_VELMODELS = ("kim1983", "kim2011")
+
+
+def snapshot_velmodels(cfg) -> tuple:
+    """The models whose `.sum` an augmentation checks: the cluster's own velocity models, or the
+    two Korean models for a cluster that names none (the legacy domestic clusters)."""
+    names = tuple(vm.name for vm in (getattr(cfg, "velocity_models", None) or ()))
+    return names or LEGACY_VELMODELS
+
+
+def sum_snapshot(cfg, velmodels=None) -> dict:
     """{velmodel: {cuspid: (time UTCDateTime, lat, lon, depth_km)}} from the current `.sum`
-    files; a velmodel with no/empty .sum maps to {}."""
+    files; a velmodel with no/empty .sum maps to {}. Default models: `snapshot_velmodels(cfg)`
+    (before 2026-11-30 the default was the two Korean models whatever the cluster used, so a
+    cluster with other models was checked against nothing)."""
+    if velmodels is None:
+        velmodels = snapshot_velmodels(cfg)
     snap = {}
     for vm in velmodels:
         df = sumio.read_sum(config.sum_file(cfg, vm))
