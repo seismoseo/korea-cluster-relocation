@@ -64,6 +64,24 @@ def _pre_p_noise(wf_dir, eid, net, sta, sensor, p_time, pre=(2.0, 0.3)):
     return peak
 
 
+def skhash_magnitudes(ids, cusp2eid, cat_mag):
+    """Magnitudes for SKHASH's catalog file, one per located event (HYPOINVERSE id).
+
+    SKHASH refuses its whole input when any value is empty ("There are null values in datasets"), so an event without
+    a magnitude gets the placeholder 0.0: an event missing from the catalog, or one listed with a blank magnitude (a
+    ComCat row without one is read as NaN). SKHASH carries the magnitude to its output only; the mechanisms do not
+    use it. Returns (magnitudes, the catalog event ids, or HYPOINVERSE ids, of the events given the placeholder)."""
+    mags, no_mag = [], []
+    for i in ids:
+        eid = cusp2eid.get(int(i))
+        m = cat_mag.get(eid)
+        if m is None or not np.isfinite(float(m)):
+            no_mag.append(eid if eid is not None else int(i))
+            m = 0.0
+        mags.append(float(m))
+    return mags, no_mag
+
+
 def run_focal_mechanism(cfg, velmodel=None, num_cpus=1) -> dict:
     velmodel = velmodel or cfg.fm_velmodel
     in_dir, out_dir = config.fm_in_dir(cfg, velmodel), config.fm_out_dir(cfg, velmodel)
@@ -80,7 +98,12 @@ def run_focal_mechanism(cfg, velmodel=None, num_cpus=1) -> dict:
               f"nothing to do, skipping.")
         return {}
     cusp2eid = _cuspid_maps(cfg)
-    cat_mag = {e["event_id"]: e.get("mag", 0.0) for e in waveforms.load_catalog(cfg)}
+    cat_mag = {e["event_id"]: e.get("mag") for e in waveforms.load_catalog(cfg)}
+    mags, no_mag = skhash_magnitudes(sm.id, cusp2eid, cat_mag)
+    if no_mag:
+        print(f"(focal_mechanism) {cfg.name}/{velmodel}: {len(no_mag)} event(s) without a catalog magnitude, "
+              f"given the placeholder 0.0 for SKHASH: {', '.join(map(str, no_mag[:10]))}"
+              + (" ..." if len(no_mag) > 10 else ""))
     used = pd.read_csv(config.used_stations_csv(cfg))
     coord = {(str(r.Network), str(r.Code)): (float(r.Latitude), float(r.Longitude),
                                              float(r.Elevation), str(r.Sensor))
@@ -92,7 +115,7 @@ def run_focal_mechanism(cfg, velmodel=None, num_cpus=1) -> dict:
         latitude=sm.lat, longitude=sm.lon, depth=sm.depth,
         horz_uncert_km=sm.erh.fillna(0.5).clip(lower=0.1),
         vert_uncert_km=sm.erz.fillna(1.0).clip(lower=0.1),
-        mag=[cat_mag.get(cusp2eid.get(int(i)), 0.0) for i in sm.id],
+        mag=mags,
         event_id=sm.id.astype(int)))
     catfile = os.path.join(in_dir, "eq_catalog.csv")
     cat.to_csv(catfile, index=False)
