@@ -228,11 +228,13 @@ hypoDD.res
 
 def getattr_isolv_is_svd(d):
     """True when the hypoDD.inp in `d` selects SVD (ISOLV=1) — the only solver that can hit
-    the compiled MAXDATA0 array limit. Used to attribute a silent iteration-1 abort."""
+    the compiled MAXDATA0 array limit. Used to attribute a silent iteration-1 abort.
+    The line after the '*--- solution control' comment holds ISTART ISOLV NSET (as in `_inp_force_lsqr`).
+    A fixed row count is wrong: a catalog-only inp has no cross-correlation file line, which moves it."""
     try:
-        rows = [ln for ln in open(os.path.join(d, "hypoDD.inp"), errors="replace")
-                if ln.strip() and not ln.lstrip().startswith("*")]
-        return int(rows[10].split()[1]) == 1          # row 11: ISTART ISOLV NSET
+        lines = open(os.path.join(d, "hypoDD.inp"), errors="replace").read().splitlines()
+        k = next(i for i, ln in enumerate(lines) if "solution control" in ln.lower())
+        return int(lines[k + 1].split()[1]) == 1
     except Exception:
         return False
 
@@ -242,7 +244,67 @@ class _MaxData0Overflow(RuntimeError):
     limit has been exceeded. Caught by `_exec_hypodd` to auto-fallback to LSQR."""
 
 
-def _exec_hypodd_once(d, timeout=None):
+class _SvdStalled(RuntimeError):
+    """Raised when an SVD hypoDD run stops making progress (see `_run_svd_watched`). Caught by
+    `_exec_hypodd` to fall back to LSQR, as for `_MaxData0Overflow`."""
+
+
+# HypoDD's SVD (svd.f, Golub-Reinsch) iterates until the off-diagonal terms fall below EPS and has no
+# iteration cap, so a matrix holding NaN or Inf (e.g. after an event is pushed above the surface by a
+# poorly constrained first step) makes it loop forever at 100 % CPU. Seen on the Les Diablerets 2026
+# dt.ct run: iteration 1 took under a second, iteration 2 was still running after 30 minutes.
+# An SVD iteration is treated as hung when it runs longer than both _SVD_STALL_FLOOR_S and
+# _SVD_STALL_FACTOR times the slowest earlier iteration of the same run; the first iteration, which has
+# nothing to compare with, gets _SVD_FIRST_ITER_LIMIT_S. Measured before this was written: the slowest
+# iteration of 272 SVD runs on disk took 2.1 s (G 9248 x 140); the compiled maximum (MAXDATA0 100,000 rows,
+# MAXEVE0 215 events, 860 columns) scales that to roughly 15 minutes, inside the first-iteration limit.
+_SVD_STALL_FLOOR_S = 300.0
+_SVD_STALL_FACTOR = 50.0
+_SVD_FIRST_ITER_LIMIT_S = 3600.0
+
+
+def _run_svd_watched(d, poll_s=2.0):
+    """Run hypoDD in `d` like subprocess.run(capture_output=True), watching its per-iteration output
+    files (hypoDD.reloc.0*, written after every iteration). Kills it and raises `_SvdStalled` when one
+    iteration runs past the limit above. Returns a CompletedProcess."""
+    import time
+    t_wall = time.time() - 1.0                                  # files of THIS run only (mtime >= launch)
+    proc = subprocess.Popen(["hypoDD", "hypoDD.inp"], cwd=d, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, errors="replace")
+    t_last, n_done, slowest = time.monotonic(), 0, 0.0
+    while True:
+        try:
+            out, err = proc.communicate(timeout=poll_s)        # keeps the output read so far on timeout
+            return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+        except subprocess.TimeoutExpired:
+            pass
+        now = time.monotonic()
+        n = sum(1 for f in glob(os.path.join(d, "*.reloc.0*")) if os.path.getmtime(f) >= t_wall)
+        if n > n_done:
+            slowest = max(slowest, now - t_last)
+            t_last, n_done = now, n
+        limit = (_SVD_FIRST_ITER_LIMIT_S if n_done == 0
+                 else max(_SVD_STALL_FLOOR_S, _SVD_STALL_FACTOR * slowest))
+        if now - t_last > limit:
+            proc.kill()
+            out, err = proc.communicate()
+            with open(os.path.join(d, "hypoDD.sum"), "w") as f:
+                f.write((out or "") + ("\n--- stderr ---\n" + err if err else "")
+                        + f"\n--- killed: SVD iteration {n_done + 1} ran {now - t_last:.0f} s "
+                          f"(limit {limit:.0f} s; slowest earlier iteration {slowest:.1f} s) ---\n")
+            keep = os.path.join(d, "reloc_svd_attempt")         # the hung attempt's iterations, kept apart
+            os.makedirs(keep, exist_ok=True)
+            for f in glob(os.path.join(d, "*.reloc.0*")):
+                shutil.move(f, os.path.join(keep, os.path.basename(f)))
+            shutil.copyfile(os.path.join(d, "hypoDD.sum"), os.path.join(keep, "hypoDD.sum"))
+            if os.path.exists(os.path.join(d, "hypoDD.log")):
+                shutil.copyfile(os.path.join(d, "hypoDD.log"), os.path.join(keep, "hypoDD.log"))
+            raise _SvdStalled(f"hypoDD SVD made no progress in iteration {n_done + 1} for "
+                              f"{now - t_last:.0f} s (limit {limit:.0f} s; slowest earlier iteration "
+                              f"{slowest:.1f} s)")
+
+
+def _exec_hypodd_once(d, timeout=None, svd_watch=False):
     """Run hypoDD once in directory `d` (which must already hold hypoDD.inp + inputs),
     capture stdout to hypoDD.sum, archive per-iteration *.reloc.0* into reloc/, and
     guard against an empty reloc. Returns the hypoDD.reloc path.
@@ -255,7 +317,10 @@ def _exec_hypodd_once(d, timeout=None):
     raises `subprocess.TimeoutExpired` on overrun — bootstrap callers catch that to
     drop pathological resampled replicas that send LSQR into an infinite damping loop
     (see `bootstrap_relocation._one`). Real calls keep `timeout=None` so a slow but
-    valid run is never killed mid-iteration."""
+    valid run is never killed mid-iteration.
+
+    `svd_watch=True` (real SVD calls, from `_exec_hypodd`) runs it under `_run_svd_watched`,
+    which raises `_SvdStalled` when one iteration hangs; the overall run time stays unbounded."""
     os.makedirs(os.path.join(d, "reloc"), exist_ok=True)
     # Remove any hypoDD.reloc left by a PREVIOUS run before launching. hypoDD's
     # "STOP >>> Increase MAXDATA0" aborts with exit code 0 and (depending on the build)
@@ -265,8 +330,11 @@ def _exec_hypodd_once(d, timeout=None):
     _stale = os.path.join(d, "hypoDD.reloc")
     if os.path.exists(_stale):
         os.remove(_stale)
-    proc = subprocess.run(["hypoDD", "hypoDD.inp"], cwd=d,
-                          capture_output=True, text=True, errors="replace", timeout=timeout)
+    if svd_watch and timeout is None:
+        proc = _run_svd_watched(d)
+    else:
+        proc = subprocess.run(["hypoDD", "hypoDD.inp"], cwd=d,
+                              capture_output=True, text=True, errors="replace", timeout=timeout)
     # Capture BOTH stdout and stderr into hypoDD.sum — hypoDD's STOP/ERROR messages
     # (including 'STOP >>> Increase MAXDATA0') go to stderr, while the normal progress
     # output goes to stdout. Without stderr we can't detect why the run aborted.
@@ -418,14 +486,16 @@ def _exec_hypodd(d, inp, adapt_damping=False, cnd_range=(40.0, 80.0), max_attemp
         with open(os.path.join(d, "hypoDD.inp"), "w") as f:
             f.write(build_hypodd_inp(inp))
         try:
-            return _exec_hypodd_once(d)
-        except _MaxData0Overflow:
-            # SVD array overflow — transparently retry with LSQR + adaptive damping.
+            return _exec_hypodd_once(d, svd_watch=getattr(inp, "isolv", 1) == 1)
+        except (_MaxData0Overflow, _SvdStalled) as e:
+            # SVD array overflow, or an SVD run that hung (see _run_svd_watched) — transparently
+            # retry with LSQR + adaptive damping.
             # Only meaningful when we were ON SVD; if isolv is already 2 the binary
             # has a different limit issue and we should not silently loop.
             if getattr(inp, "isolv", 1) != 1:
                 raise
-            print(f"  [hypodd] SVD MAXDATA0 overflow — auto-falling back to LSQR "
+            why = "MAXDATA0 overflow" if isinstance(e, _MaxData0Overflow) else f"run hung ({e})"
+            print(f"  [hypodd] SVD {why} — auto-falling back to LSQR "
                   f"(isolv=2) with adaptive damping; original isolv=1 inp preserved in "
                   f"hypoDD.inp_svd_attempt.")
             shutil.move(os.path.join(d, "hypoDD.inp"),
