@@ -479,7 +479,10 @@ class ClusterConfig:
     fm_min_polarity_weight: float = 0.3      # drop |phase_polarity| below this (ambiguous first motion)
     fm_min_pick_prob: float = 0.5            # drop polarities from P picks with probability below this
     fm_quality_keep: tuple = ("A", "B")      # SKHASH quality grades kept as "high confidence"
-    fm_use_sp_ratio: bool = True             # also feed S/P amplitude ratios (combined inversion)
+    fm_use_sp_ratio: bool = False            # polarities only. PhaseNet+ (EQNet) amplitudes are window peaks that run
+                                             # 10 s past the P pick and are not cut at S, so for S-P < 10 s the S/P
+                                             # ratio is 1 by construction; True only with amplitudes measured in
+                                             # separate P and S windows
     fm_sp_min_snr: float = 3.0               # drop S/P ratios where P or S SNR < this (pre-P noise)
     fm_npolmin: int = 8                      # SKHASH minimum number of polarities
     fm_delmax_km: float = 120.0              # SKHASH max source-receiver distance
