@@ -63,14 +63,27 @@ def _fix_pha_longitude(pha_path, east=True):
             f.write(line)
 
 
+def _fix_pha_station_labels(pha_path):
+    """ncsn2pha writes a station label as the two network columns followed by the site code, so a one-letter
+    network gives a label with a blank inside ("S GBERN") and ph2dt, which reads the line free-format, takes the
+    site code for the travel time. Close the blank ("SGBERN", the label _sta_to_stationdat and the dt.cc writer
+    use), keeping the width of the label field; lines of two-letter networks are not changed."""
+    lines = open(pha_path).readlines()
+    fixed = [line if line.startswith("#") or len(line) < 7 or line[0] == " " or line[1] != " "
+             else (line[0] + line[2:7]).ljust(7) + line[7:] for line in lines]
+    if fixed != lines:
+        with open(pha_path, "w") as f:
+            f.writelines(fixed)
+
+
 def _sta_to_stationdat(hyp_sta, station_dat):
     """Convert <Region>_hyp.sta (HYPOINVERSE) -> HypoDD station.dat (NETSTA lat lon), signed by the
-    hemisphere letters (col 26 N/S, col 38 E/W)."""
+    hemisphere letters (col 26 N/S, col 38 E/W). A one-letter network leaves no blank in the label."""
     with open(hyp_sta) as f:
         lines = f.readlines()
     with open(station_dat, "w") as f:
         for line in lines:
-            net, sta = line[6:8], line[0:5].replace(" ", "")
+            net, sta = line[6:8].strip(), line[0:5].replace(" ", "")
             lat = round(int(line[15:17]) + float(line[18:25]) / 60, 5)
             lon = round(int(line[26:29]) + float(line[30:37]) / 60, 5)
             if line[25:26] == "S":
@@ -103,6 +116,7 @@ def prep_ph2dt(cfg, velmodel="kim1983"):
     subprocess.run(["ncsn2pha", f"{region}_dd.arc", f"{region}.pha"],
                    cwd=d, check=True, stdout=subprocess.DEVNULL)
     _fix_pha_longitude(os.path.join(d, f"{region}.pha"), east=cfg.epicenter[1] >= 0)
+    _fix_pha_station_labels(os.path.join(d, f"{region}.pha"))
     shutil.copyfile(os.path.join(d, f"{region}.pha"), os.path.join(d, f"{region}_mod.pha"))
 
     _sta_to_stationdat(config.sta_hyp_file(cfg), os.path.join(d, "station.dat"))
