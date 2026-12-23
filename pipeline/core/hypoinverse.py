@@ -92,6 +92,17 @@ def _pick_prob(lookup, net, sta, phase):
 
 
 # --------------------------------------------------------------------- STA
+def _hyp_sta_line(sta, net, la, lo):
+    """One station line of <Region>_hyp.sta (HYPOINVERSE station format 2): site code in columns 1-5, network in
+    7-8, latitude from 16, longitude from 27. The network is padded to its two columns: a one-letter code (the
+    Swiss school network "S") written as it is moved every later column one place to the left, HYPOINVERSE stopped
+    with "ERROR READING STATION FILE" and no event was located."""
+    la_a, lo_a = abs(la), abs(lo)
+    lat = "{:2} {:7.4f}{}".format(int(la_a), 60 * (la_a - int(la_a)), _hemi(la, "N", "S"))
+    lon = "{:3} {:7.4f}{}".format(int(lo_a), 60 * (lo_a - int(lo_a)), _hemi(lo, "E", "W"))
+    return "{:<5} {:<2}  HHZ  {}{}{:4}\n".format(sta, net, lat, lon, 0)
+
+
 def write_sta(cfg):
     """Write STA/<Region>.sta (CSV) and STA/<Region>_hyp.sta (HYPOINVERSE fmt 2)."""
     coords = {}  # (sta, file network) -> (net, stla, stlo); a code in two networks = two stations
@@ -116,10 +127,7 @@ def write_sta(cfg):
         for k in sorted(coords):
             sta = k[0]
             net, la, lo = coords[k]
-            la_a, lo_a = abs(la), abs(lo)
-            lat = "{:2} {:7.4f}{}".format(int(la_a), 60 * (la_a - int(la_a)), _hemi(la, "N", "S"))
-            lon = "{:3} {:7.4f}{}".format(int(lo_a), 60 * (lo_a - int(lo_a)), _hemi(lo, "E", "W"))
-            fh.write("{:<5} {}  HHZ  {}{}{:4}\n".format(sta, net, lat, lon, 0))
+            fh.write(_hyp_sta_line(sta, net, la, lo))
     return config.sta_hyp_file(cfg)
 
 
